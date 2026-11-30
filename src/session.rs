@@ -86,6 +86,15 @@ async fn refresh_and_persist<S: TwitchAuthStore>(
     let Some(refreshed) =
         crate::native::refresh_access_token(http, client_id, &auth.tokens.refresh_token).await?
     else {
+        // Twitch refuses a refresh token that was used before, and a public
+        // client's can be used once. Another task or process may have
+        // refreshed first and stored what it got: that login is good, and
+        // clearing it would log the user out for losing a race.
+        if let Some(current) = load_stored_auth(store).await?
+            && current.tokens.refresh_token != auth.tokens.refresh_token
+        {
+            return Ok(Some(current));
+        }
         store
             .clear_auth()
             .await

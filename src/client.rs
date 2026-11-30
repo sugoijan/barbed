@@ -57,7 +57,8 @@ pub async fn send_prepared_request_with_metadata(
     Ok(HttpResponse {
         status: response.status_code(),
         headers,
-        body: response.text().await.unwrap_or_default(),
+        // A body cut short is a failed request, not an empty answer.
+        body: response.text().await?,
     })
 }
 

@@ -35,7 +35,7 @@ Workspace crates:
 - `barbed` — core Twitch/OAuth/EventSub/IRC APIs
 - `barbed-emotes` — emotes without I/O, usable by itself (it builds for wasm): one model for all four providers, parsers for their answers that check every id and image address, word matching with modifiers (7TV zero-width, FrankerFaceZ and BetterTTV effects), a set loader driven by requests the caller makes, and the proxy routes a client and its server share
 
-Generated Twitch surface data lives in [`twitch_catalog`](/Users/jan/sugoijan/barbed/twitch_catalog/summary.json) and is refreshed by [`tools/twitch_surface.py`](/Users/jan/sugoijan/barbed/tools/twitch_surface.py).
+Generated Twitch surface data lives in [`twitch_catalog`](twitch_catalog/summary.json) and is refreshed by [`tools/twitch_surface.py`](tools/twitch_surface.py).
 
 > [!NOTE]
 > Disclaimer: this crate is heavily vibecoded, if you don't like it, don't use it.

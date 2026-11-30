@@ -241,7 +241,11 @@ pub async fn send_prepared_request_with_metadata(
             value: value.to_str().unwrap_or_default().to_string(),
         })
         .collect();
-    let body = response.text().await.unwrap_or_default();
+    // A body cut short is a failed request, not an empty answer.
+    let body = response
+        .text()
+        .await
+        .context("failed to read the response body")?;
     Ok(HttpResponse {
         status,
         headers,

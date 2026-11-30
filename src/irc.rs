@@ -111,15 +111,33 @@ pub fn connect_commands(config: &TwitchIrcConfig) -> Vec<String> {
         commands
             .push("CAP REQ :twitch.tv/tags twitch.tv/commands twitch.tv/membership".to_string());
     }
-    commands.push(format!("JOIN #{}", config.channel.to_lowercase()));
+    commands.push(format!("JOIN #{}", channel_name(config)));
     commands
 }
 
 pub fn disconnect_commands(config: &TwitchIrcConfig) -> Vec<String> {
     vec![
-        format!("PART #{}", config.channel.to_lowercase()),
+        format!("PART #{}", channel_name(config)),
         "QUIT".to_string(),
     ]
+}
+
+/// The channel as Twitch names it: lowercase, without the `#` a caller may
+/// have written before it (`JOIN ##channel` joins nothing, without a word).
+fn channel_name(config: &TwitchIrcConfig) -> String {
+    config.channel.trim_start_matches('#').to_lowercase()
+}
+
+/// Refuses a line that would be more than one on the wire: after a CR or an
+/// LF, the rest of it would be read as a command of its own.
+fn check_single_line(line: &str) -> Result<(), IrcError> {
+    if line.contains(['\r', '\n']) {
+        return Err(IrcError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "an IRC line cannot contain a line break",
+        )));
+    }
+    Ok(())
 }
 
 pub fn ping_response(line: &str) -> Option<String> {
@@ -143,14 +161,12 @@ pub fn unescape_irc_tag(value: &str) -> String {
                     'r' => result.push('\r'),
                     'n' => result.push('\n'),
                     '\\' => result.push('\\'),
-                    other => {
-                        result.push('\\');
-                        result.push(other);
-                    }
+                    // IRCv3: a backslash before any other character is
+                    // dropped and the character kept.
+                    other => result.push(other),
                 }
-            } else {
-                result.push('\\');
             }
+            // IRCv3: a backslash that ends the value is dropped.
         } else {
             result.push(ch);
         }
@@ -336,6 +352,7 @@ impl TwitchIrcApi for InMemoryTwitchIrcClient {
         if state.closed {
             return Err(IrcError::Closed);
         }
+        check_single_line(line)?;
         state.outbound.push(line.to_string());
         Ok(())
     }
@@ -364,6 +381,10 @@ pub struct TwitchIrcClient {
     /// The line being read. It is kept between calls: a `next_event` dropped
     /// part-way through a line (as `select!` does) loses none of it.
     line: Vec<u8>,
+    /// A `PONG` not written yet. It is kept between calls like `line`: a
+    /// `next_event` dropped part-way through the write loses none of it, and
+    /// the next call sends the rest.
+    outbox: Vec<u8>,
     closed: bool,
 }
 
@@ -392,8 +413,24 @@ impl TwitchIrcClient {
             reader: tokio::io::BufReader::new(read_half),
             writer: write_half,
             line: Vec::new(),
+            outbox: Vec::new(),
             closed: false,
         })
+    }
+
+    /// Writes what is left of `outbox`. Bytes leave it only once they are
+    /// written, so a call that is dropped here can be made again.
+    async fn flush_outbox(&mut self) -> Result<(), IrcError> {
+        use tokio::io::AsyncWriteExt;
+
+        while !self.outbox.is_empty() {
+            let written = self.writer.write(&self.outbox).await?;
+            if written == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WriteZero).into());
+            }
+            self.outbox.drain(..written);
+        }
+        Ok(())
     }
 }
 
@@ -408,6 +445,9 @@ impl TwitchIrcApi for TwitchIrcClient {
         }
 
         loop {
+            // A `PONG` that a dropped call left unsent goes out first.
+            self.flush_outbox().await?;
+
             // `read_until` keeps what it has read in `self.line` if this
             // future is dropped, where `read_line` would lose it.
             let read = self.reader.read_until(b'\n', &mut self.line).await?;
@@ -424,7 +464,11 @@ impl TwitchIrcApi for TwitchIrcClient {
             }
 
             if let Some(response) = ping_response(&line) {
-                send_line(&mut self.writer, &response).await?;
+                // Queued before it is written: the line is already taken, so
+                // a write dropped half-way must not lose the `PONG` with it.
+                self.outbox.extend_from_slice(response.as_bytes());
+                self.outbox.extend_from_slice(b"\r\n");
+                self.flush_outbox().await?;
             }
             return Ok(Some(parse_line(&line, self.raw_mode)));
         }
@@ -434,6 +478,8 @@ impl TwitchIrcApi for TwitchIrcClient {
         if self.closed {
             return Err(IrcError::Closed);
         }
+        check_single_line(line)?;
+        self.flush_outbox().await?;
         send_line(&mut self.writer, line).await
     }
 
@@ -443,6 +489,7 @@ impl TwitchIrcApi for TwitchIrcClient {
         if self.closed {
             return Err(IrcError::Closed);
         }
+        self.flush_outbox().await?;
         for command in &self.disconnect {
             send_line(&mut self.writer, command).await?;
         }
@@ -459,6 +506,7 @@ async fn send_line(
 ) -> Result<(), IrcError> {
     use tokio::io::AsyncWriteExt;
 
+    check_single_line(line)?;
     writer.write_all(format!("{line}\r\n").as_bytes()).await?;
     Ok(())
 }
@@ -479,6 +527,48 @@ mod tests {
                 "JOIN #coolchannel".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn a_channel_written_with_its_hash_is_joined_once() {
+        let config = TwitchIrcConfig::new("viewer", "secret", "#CoolChannel");
+        assert_eq!(
+            connect_commands(&config).last().map(String::as_str),
+            Some("JOIN #coolchannel")
+        );
+        assert_eq!(disconnect_commands(&config)[0], "PART #coolchannel");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_line_with_a_line_break_is_refused() {
+        let config = TwitchIrcConfig::new("viewer", "secret", "coolchannel");
+        let mut client = InMemoryTwitchIrcClient::new(config);
+        let sent = client.outbound_lines().len();
+        for line in [
+            "PRIVMSG #coolchannel :hi\r\nPRIVMSG #coolchannel :/ban someone",
+            "PRIVMSG #coolchannel :hi\nQUIT",
+            "PRIVMSG #coolchannel :hi\rQUIT",
+        ] {
+            assert!(matches!(
+                client.send_raw(line).await,
+                Err(IrcError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+            ));
+        }
+        assert_eq!(client.outbound_lines().len(), sent);
+        client
+            .send_raw("PRIVMSG #coolchannel :hi")
+            .await
+            .expect("one line is sent");
+    }
+
+    #[test]
+    fn unescape_follows_the_message_tags_specification() {
+        assert_eq!(unescape_irc_tag(r"a\sb\:c\\d\re\nf"), "a b;c\\d\re\nf");
+        // A backslash before a character with no escape, or at the end, is
+        // dropped.
+        assert_eq!(unescape_irc_tag(r"a\bc"), "abc");
+        assert_eq!(unescape_irc_tag(r"abc\"), "abc");
+        assert_eq!(unescape_irc_tag(r"abc\\"), "abc\\");
     }
 
     #[test]
@@ -534,6 +624,60 @@ mod tests {
             other => panic!("expected the whole message, got {other:?}"),
         }
         server.await.expect("the server task");
+    }
+
+    #[cfg(feature = "tokio-irc")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_ping_is_answered_on_the_wire() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("a local port");
+        let mut config = TwitchIrcConfig::new("viewer", "secret", "chan");
+        config.host = "127.0.0.1".to_string();
+        config.port = listener.local_addr().expect("its address").port();
+
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.expect("the client");
+            let (read_half, mut write_half) = socket.into_split();
+            write_half
+                .write_all(b"PING :tmi.twitch.tv\r\n")
+                .await
+                .expect("a ping");
+            let mut lines = BufReader::new(read_half).lines();
+            let mut sent = Vec::new();
+            while let Some(line) = lines.next_line().await.expect("a line") {
+                sent.push(line);
+            }
+            sent
+        });
+
+        let mut client = TwitchIrcClient::connect(config)
+            .await
+            .expect("a connection");
+        let event = client
+            .next_event()
+            .await
+            .expect("a read")
+            .expect("an event");
+        assert_eq!(
+            event,
+            TwitchIrcEvent::Ping {
+                payload: Some(":tmi.twitch.tv".to_string())
+            }
+        );
+        assert!(matches!(
+            client.send_raw("PRIVMSG #chan :hi\r\nQUIT").await,
+            Err(IrcError::Io(_))
+        ));
+        client.close().await.expect("close");
+
+        let sent = server.await.expect("the server task");
+        assert_eq!(
+            sent[sent.len() - 3..],
+            ["PONG :tmi.twitch.tv", "PART #chan", "QUIT"]
+        );
     }
 
     #[test]

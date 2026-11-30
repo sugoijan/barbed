@@ -1,6 +1,75 @@
 # Changelog
 
-This file is append-only and records `barbed` changesO. Each entry lists the public API involved, the root feature flags needed, and any known gaps that still remain.
+This file is append-only and records `barbed` changes. Each entry lists the public API involved, the root feature flags needed, and any known gaps that still remain.
+
+## 0.0.9 - 2026-11-30
+
+### Fixes from a second review of the whole codebase
+
+- Public API added/changed:
+  - breaking: `oauth::build_oidc_authorize_url` takes `state: Option<&str>`
+    before `response_type` and sends it as given. Before, an OIDC flow built
+    with it had no `state` to check on the redirect, so nothing stopped
+    another site from starting it in the user's name
+  - fixed: a device code login gets the scopes it asks for.
+    `oauth::device_code_request` and `device_code_request_with_scope` (and
+    so `TwitchAuthClient`'s device flow) sent them as `scope`, the name RFC
+    8628 gives the field. Twitch reads `scopes` and ignores `scope` without
+    an error, so the token came back with no scopes at all. Checked against
+    the live endpoint on 2026-11-30: `scope` gave a token whose `scope` was
+    `null`, `scopes` one with both scopes asked for. The token request
+    needs none, though Twitch's documentation lists the field there too:
+    the token carries those of its device code
+  - fixed: two refreshes at once no longer log the user out.
+    `ensure_valid_stored_auth` and `refresh_stored_auth` cleared the stored
+    login whenever Twitch refused the refresh token, and the token of a
+    public client can be used once: the slower of two callers was refused
+    just after the faster one stored good tokens. A refused refresh now
+    reads the store again and answers with what is there when its refresh
+    token is another one; the login is cleared only otherwise
+  - fixed: an EventSub message of a type this crate does not know no longer
+    ends `EventSubChatStream`. `next_event` answered it with an error, which
+    means the connection is gone, and a consumer that reconnected met the
+    same message again; `connect_chat_stream` failed on one that came before
+    the welcome. Both skip it now
+  - fixed: `connect_chat_stream` gives up after 30 seconds without a
+    connection. The welcome timeout started only once the socket was up, so
+    a server that accepted and then stalled in TLS or the handshake kept it
+    waiting forever
+  - `EventSubChatStream::next_event` logs a warning for a notification whose
+    event does not decode, instead of dropping it without a trace
+  - fixed: one field that is no string among the unnamed fields of an
+    EventSub `condition` or `transport` no longer fails the whole message.
+    `EventSubCondition::extra` and `EventSubTransport::extra` keep a string
+    as it is and any other value as its JSON text, and leave a `null` out.
+    The type stays `BTreeMap<String, String>`: a value that was no string
+    is written back as one
+  - fixed: `TwitchIrcApi::send_raw` refuses a line with a CR or an LF in it
+    (`IrcError::Io`, `InvalidInput`) on both clients, as does
+    `TwitchIrcClient::connect` for a login, token or channel with one.
+    Before, text relayed into `send_raw` could carry a second command
+  - fixed: a channel written with its `#` is joined. `irc::connect_commands`
+    and `irc::disconnect_commands` sent `JOIN ##channel`, which Twitch
+    answers with nothing
+  - fixed: `TwitchIrcClient::next_event` no longer loses a `PONG` when it is
+    dropped part-way through writing it, as `select!` does. The answer is
+    kept on the client and what is left of it goes out on the next
+    `next_event`, `send_raw` or `close`
+  - fixed: `irc::unescape_irc_tag` drops the backslash of an escape it does
+    not know and one that ends the value, as the IRCv3 message tags
+    specification says. Before, both were kept
+  - fixed: a response whose body cannot be read is an error on both
+    transports (`native::send_prepared_request_with_metadata` and the
+    Cloudflare `client` one). Before, it was an empty body, and the caller
+    saw a JSON error for what was a broken connection
+  - the README's links to `twitch_catalog` and `tools/twitch_surface.py`
+    are relative; they pointed at a path on the author's machine
+- Root feature flags:
+  - `reqwest-client` for the refresh and body fixes, `tokio-eventsub` for
+    the stream, `tokio-irc` for the IRC client, `cloudflare-worker` for its
+    body fix; none for the rest
+- Known remaining gaps:
+  - the refresh race fix has no test: it needs the token endpoint
 
 ## 0.0.8 - 2026-11-24
 

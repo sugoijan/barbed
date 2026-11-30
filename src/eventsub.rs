@@ -62,8 +62,26 @@ pub struct EventSubCondition {
     pub moderator_user_id: Option<String>,
     #[serde(default)]
     pub user_id: Option<String>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "extra_fields")]
     pub extra: BTreeMap<String, String>,
+}
+
+/// The fields a struct does not name, as text: a string as it is, any other
+/// value as its JSON, a `null` left out. Twitch writes them as strings; one
+/// that is not must not cost the whole message it comes in.
+fn extra_fields<'de, D>(deserializer: D) -> Result<BTreeMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let fields = BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?;
+    Ok(fields
+        .into_iter()
+        .filter_map(|(name, value)| match value {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(text) => Some((name, text)),
+            other => Some((name, other.to_string())),
+        })
+        .collect())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,7 +96,7 @@ pub struct EventSubTransport {
     pub secret: Option<String>,
     #[serde(default)]
     pub conduit_id: Option<String>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "extra_fields")]
     pub extra: BTreeMap<String, String>,
 }
 
@@ -986,6 +1004,62 @@ mod tests {
         assert_eq!(chat_message.chatter_user_login, "challenger");
         assert_eq!(chat_message.source_timestamp, envelope.message_timestamp());
         assert_eq!(envelope.broadcaster_user_id(), Some("777"));
+    }
+
+    #[test]
+    fn a_field_that_is_no_string_does_not_cost_the_message() {
+        let envelope = decode_eventsub_websocket_message(
+            r#"{
+                "metadata": {
+                    "message_id": "m1",
+                    "message_type": "notification",
+                    "message_timestamp": "2024-01-01T00:00:00Z"
+                },
+                "payload": {
+                    "subscription": {
+                        "id": "s1",
+                        "type": "channel.chat.message",
+                        "version": "1",
+                        "condition": {
+                            "broadcaster_user_id": "777",
+                            "user_id": null,
+                            "reward_id": "abc",
+                            "limit": 5
+                        },
+                        "transport": {
+                            "method": "websocket",
+                            "session_id": "session-1",
+                            "connected_at": "2024-01-01T00:00:00Z",
+                            "disconnected_at": null
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("a message");
+        let subscription = envelope.subscription().expect("a subscription");
+        let condition = &subscription.condition;
+        assert_eq!(condition.broadcaster_user_id.as_deref(), Some("777"));
+        assert_eq!(condition.user_id, None);
+        assert_eq!(
+            condition.extra,
+            BTreeMap::from([
+                ("limit".to_string(), "5".to_string()),
+                ("reward_id".to_string(), "abc".to_string()),
+            ])
+        );
+        let transport = subscription.transport.as_ref().expect("a transport");
+        assert_eq!(transport.session_id.as_deref(), Some("session-1"));
+        assert_eq!(
+            transport.extra,
+            BTreeMap::from([(
+                "connected_at".to_string(),
+                "2024-01-01T00:00:00Z".to_string()
+            )])
+        );
+        // Written back as it was read where it was text.
+        let written = serde_json::to_value(transport).expect("JSON");
+        assert_eq!(written["connected_at"], "2024-01-01T00:00:00Z");
     }
 
     #[test]

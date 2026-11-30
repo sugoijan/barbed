@@ -10,11 +10,11 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{Message as WsMessage, Utf8Bytes, http::Uri};
-use tracing::{debug, trace};
+use tracing::{debug, trace, warn};
 
 use super::{ChatSubscriptionConfig, EventSubAuthError, send_prepared_request};
 use crate::eventsub::{
-    EventSubMessageType, EventSubStreamEvent, EventSubWebSocketSession,
+    EventSubError, EventSubMessageType, EventSubStreamEvent, EventSubWebSocketSession,
     channel_chat_message_delete_subscription_request, channel_chat_message_subscription_request,
     decode_eventsub_websocket_message,
 };
@@ -29,6 +29,11 @@ const KEEPALIVE_MARGIN: Duration = Duration::from_secs(5);
 /// How long a new connection may take to send its welcome. Twitch sends it
 /// at once.
 const WELCOME_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// How long the connection itself may take: the name lookup, TCP, TLS and
+/// the WebSocket handshake. Without it a server that accepts and then says
+/// nothing would keep `connect_chat_stream` waiting forever.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 type EventSubSocket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>;
 
@@ -77,11 +82,32 @@ impl EventSubChatStream {
             };
             let envelope = decode_eventsub_websocket_message(&text)
                 .context("failed to parse EventSub payload")?;
-            if let Some(event) = envelope
-                .stream_event()
-                .context("failed to decode EventSub stream event")?
-            {
-                return Ok(Some(event));
+            match envelope.stream_event() {
+                Ok(Some(event)) => return Ok(Some(event)),
+                Ok(None) => {
+                    // This stream subscribes to chat alone, so a notification
+                    // is dropped only when its event did not decode: said
+                    // aloud, or chat would go quiet without a trace.
+                    if envelope.metadata.message_type == "notification" {
+                        warn!(
+                            message_id = %envelope.metadata.message_id,
+                            subscription_type = ?envelope.metadata.subscription_type,
+                            "dropping an EventSub notification this stream could not read"
+                        );
+                    }
+                }
+                // A message type newer than this crate is skipped: the
+                // connection is as alive as before, and giving it up would
+                // only meet the same message on the next one.
+                Err(EventSubError::UnsupportedMessageType(message_type)) => {
+                    debug!(
+                        message_type,
+                        "skipping an EventSub message of an unknown type"
+                    );
+                }
+                Err(err) => {
+                    return Err(err).context("failed to decode EventSub stream event");
+                }
             }
         }
     }
@@ -164,8 +190,9 @@ async fn connect_eventsub_websocket(
             .context("invalid authorization header")?,
     );
 
-    let (ws, response) = connect_async(request)
+    let (ws, response) = tokio::time::timeout(CONNECT_TIMEOUT, connect_async(request))
         .await
+        .context("EventSub WebSocket did not connect in time")?
         .context("failed to connect to EventSub WebSocket")?;
     trace!(status = ?response.status(), endpoint, "connected to EventSub");
     Ok(ws)
@@ -191,7 +218,11 @@ async fn wait_for_session_welcome(ws: &mut EventSubSocket) -> Result<EventSubWeb
     while let Some(text) = next_text_frame(ws).await? {
         let envelope = decode_eventsub_websocket_message(&text)
             .context("failed to parse EventSub welcome payload")?;
-        match envelope.message_type()? {
+        // A message type newer than this crate is not the welcome: skipped.
+        let Ok(message_type) = envelope.message_type() else {
+            continue;
+        };
+        match message_type {
             EventSubMessageType::SessionWelcome => {
                 return envelope
                     .session()

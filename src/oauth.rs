@@ -179,13 +179,21 @@ pub fn device_code_request(client_id: &str, scopes: &[String]) -> PreparedReques
     device_code_request_with_scope(client_id, &scope_string)
 }
 
+/// The request for a device code, with the scopes separated by spaces.
+///
+/// The field is `scopes`, the name Twitch reads. `scope`, the name RFC 8628
+/// gives it, is ignored without an error: the device code is issued and the
+/// token it leads to has no scopes (checked against the live endpoint on
+/// 2026-11-30).
 pub fn device_code_request_with_scope(client_id: &str, scope_string: &str) -> PreparedRequest {
     form_post_request(
         TWITCH_DEVICE_CODE_URL,
-        &[("client_id", client_id), ("scope", scope_string)],
+        &[("client_id", client_id), ("scopes", scope_string)],
     )
 }
 
+/// The request that trades a device code for tokens. It names no scopes:
+/// the token carries those the device code was asked for.
 pub fn device_token_request(client_id: &str, device_code: &str) -> PreparedRequest {
     form_post_request(
         TWITCH_TOKEN_URL,
@@ -291,12 +299,21 @@ pub fn build_authorize_url<S: Serialize>(
     Ok(append_query_params(TWITCH_AUTHORIZE_URL, &params))
 }
 
+/// Builds a Twitch OIDC authorize URL.
+///
+/// `state` comes back unchanged on the redirect, and a flow that does not
+/// check it there can be started by another site in the user's name (CSRF):
+/// pass one unless the flow is protected some other way. It is sent as
+/// given; [`signing::sign_payload`] makes one that [`verify_oauth_state`]
+/// reads, as [`build_authorize_url`] does. `nonce` ties the ID token to this
+/// request and does not stand in for `state`.
 pub fn build_oidc_authorize_url(
     client_id: &str,
     redirect_uri: &str,
     scopes: &[&str],
     claims: Option<&serde_json::Value>,
     nonce: Option<&str>,
+    state: Option<&str>,
     response_type: &str,
 ) -> String {
     let mut params = vec![
@@ -307,6 +324,9 @@ pub fn build_oidc_authorize_url(
     ];
     if let Some(nonce) = nonce {
         params.push(("nonce".to_string(), nonce.to_string()));
+    }
+    if let Some(state) = state {
+        params.push(("state".to_string(), state.to_string()));
     }
     if let Some(claims) = claims {
         let claims = serde_json::to_string(claims).expect("OIDC claims JSON should serialize");
@@ -454,6 +474,55 @@ mod tests {
             vec![("Authorization".to_string(), "OAuth tok".to_string())]
         );
         assert_eq!(request.body, None);
+    }
+
+    #[test]
+    fn device_code_request_names_its_scopes_as_twitch_reads_them() {
+        let request = device_code_request(
+            "client",
+            &["user:read:chat".to_string(), "user:read:email".to_string()],
+        );
+        assert_eq!(request.url, TWITCH_DEVICE_CODE_URL);
+        let body = request.body.expect("a form body");
+        let fields: Vec<&str> = body.split('&').collect();
+        assert!(fields.contains(&"client_id=client"), "{body}");
+        // `scopes`, not RFC 8628's `scope`, which Twitch ignores.
+        assert!(
+            fields.iter().any(|field| field.starts_with("scopes=")
+                && field.contains("chat")
+                && field.contains("email")),
+            "{body}"
+        );
+        assert!(
+            !fields.iter().any(|field| field.starts_with("scope=")),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn oidc_authorize_url_carries_state_only_when_given() {
+        let with_state = build_oidc_authorize_url(
+            "client",
+            "https://example.com/callback",
+            &["openid"],
+            None,
+            Some("n-1"),
+            Some("s 1"),
+            "code",
+        );
+        assert!(with_state.contains("&nonce=n-1"));
+        assert!(with_state.ends_with("&state=s%201"));
+
+        let without_state = build_oidc_authorize_url(
+            "client",
+            "https://example.com/callback",
+            &["openid"],
+            None,
+            None,
+            None,
+            "code",
+        );
+        assert!(!without_state.contains("state="));
     }
 
     #[test]
