@@ -2,6 +2,29 @@
 
 This file is append-only and records `barbed` changes. Each entry lists the public API involved, the root feature flags needed, and any known gaps that still remain.
 
+## 0.0.10 - 2026-12-17
+
+### Dependency updates
+
+- Public API added/changed:
+  - `serde_json` 1.0.157 is now the lowest version accepted. It fixes
+    RUSTSEC-2026-0650 (stack overflow on parsing a `Value` from a crafted
+    text), RUSTSEC-2026-0649 and RUSTSEC-2026-0659. barbed parses `Value`s
+    in the answers and events Twitch sends; the other two concern code it
+    does not have
+  - the EventSub WebSocket uses the `aws-lc-rs` provider of `rustls`
+    instead of `ring`, which `rustls` 0.23.48 deprecated for having no
+    post-quantum key exchange. `connect_chat_stream` still installs it as
+    the process default only when the application has not installed one
+  - `Cargo.lock` refreshed, which also replaces the yanked `serde` 1.0.229
+    and `pin-project-lite` 0.2.18
+- Root feature flags:
+  - `tokio-eventsub` for the provider; none otherwise
+- Known remaining gaps:
+  - `aws-lc-rs` builds a larger C library than `ring` did
+  - `chrono` stays in the dependency tree, and its audit ignore with it,
+    until `worker` ships its Jiff migration (cloudflare/workers-rs#1149)
+
 ## 0.0.9 - 2026-11-30
 
 ### Fixes from a second review of the whole codebase
