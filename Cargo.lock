@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "barbed"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "barbed-emotes"
-version = "0.0.9"
+version = "0.0.10"
 dependencies = [
  "bitflags",
  "futures-util",
